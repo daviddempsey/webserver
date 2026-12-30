@@ -1,0 +1,249 @@
+name: Merge tested Cargo patches
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: read
+  checks: read
+  statuses: read
+
+jobs:
+  patch:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]' &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/cargo/')
+    runs-on: webserver
+    timeout-minutes: 5
+    steps:
+      - name: Verify the PR, signed commit, registry, lockfile and exact CI revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_REPOSITORY: daviddempsey/webserver
+          EXPECTED_BRANCH: develop
+          CI_DIGEST: '488aaf2451fc19359eed9688fbd87da2823b0435b116d09f1ed151ac66822908'
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          """Run on a fresh worker after trusted CI. Never check out or run PR content."""
+
+          import base64
+          import hashlib
+          import json
+          import os
+          import re
+          import tomllib
+          import urllib.request
+          from pathlib import Path
+
+          # Cargo.lock changes must preserve the dependency graph and registry.
+          ALLOWED = {
+              "aho-corasick",
+              "anyhow",
+              "bytes",
+              "cfg-if",
+              "itoa",
+              "log",
+              "memchr",
+              "once_cell",
+              "regex",
+              "ryu",
+              "serde",
+              "serde_core",
+              "serde_json",
+              "smallvec",
+              "thiserror",
+              "tracing",
+              "unicode-ident",
+          }
+          REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+
+
+          def require(condition, reason):
+              if not condition:
+                  raise SystemExit("Review manually: " + reason)
+
+
+          def validate_lock(old, new):
+              a = tomllib.loads(old)
+              b = tomllib.loads(new)
+              before, after = a.pop("package"), b.pop("package")
+              require(a == b and len(before) == len(after), "graph changed")
+              changed = []
+              for prev, nxt in zip(before, after, strict=True):
+                  if prev == nxt:
+                      continue
+                  name = prev["name"]
+                  require(
+                      name in ALLOWED and prev.get("source") == REGISTRY,
+                      "crate outside allowlist",
+                  )
+                  x, y = prev.pop("version"), nxt.pop("version")
+                  require(
+                      all(re.fullmatch(r"[1-9][0-9]*[.][0-9]+[.][0-9]+", v) for v in (x, y)),
+                      "unstable version",
+                  )
+                  p, q = x.split("."), y.split(".")
+                  require(p[:2] == q[:2] and int(q[2]) > int(p[2]), "not a forward patch")
+                  cs = [d.pop("checksum") for d in (prev, nxt)]
+                  require(
+                      cs[0] != cs[1] and all(re.fullmatch("[0-9a-f]{64}", c) for c in cs),
+                      "invalid checksum",
+                  )
+                  require(prev == nxt, "source, graph or metadata changed")
+                  changed.append(name)
+              require(0 < len(changed) <= 5, "unexpected batch size")
+
+
+          def gate(event, api, repo, branch, ci_digest):
+              run = event["workflow_run"]
+              require(
+                  event["repository"]["full_name"] == repo
+                  and run["head_repository"]["full_name"] == repo,
+                  "wrong repository",
+              )
+              require(
+                  run["event"] == "pull_request"
+                  and run["path"] == ".github/workflows/ci.yml"
+                  and run["conclusion"] == "success"
+                  and len(run["pull_requests"]) == 1,
+                  "CI identity",
+              )
+              ref = run["pull_requests"][0]
+              head, base = ref["head"]["sha"], ref["base"]["sha"]
+              require(head == run["head_sha"] and ref["base"]["ref"] == branch, "wrong revision")
+              number = int(ref["number"])
+              path = f"pulls/{number}"
+              pr = api(path)
+              require(
+                  pr["state"] == "open"
+                  and not pr["draft"]
+                  and pr["user"]["id"] == 49699333
+                  and pr["user"]["login"] == "dependabot[bot]"
+                  and pr["user"]["type"] == "Bot",
+                  "not a ready bot PR",
+              )
+              require(
+                  pr["head"]["repo"]["full_name"] == repo
+                  and pr["base"]["ref"] == branch
+                  and pr["head"]["ref"].startswith("dependabot/cargo/")
+                  and pr["head"]["sha"] == head
+                  and pr["base"]["sha"] == base,
+                  "branch drift",
+              )
+              require(
+                  pr["commits"] == 1
+                  and pr["changed_files"] == 1
+                  and not pr["requested_reviewers"]
+                  and not pr.get("requested_teams")
+                  and not pr["comments"]
+                  and not pr["review_comments"]
+                  and not api(path + "/reviews"),
+                  "manual review required",
+              )
+              require(
+                  all(l["name"] in {"dependencies", "rust", "cargo"} for l in pr["labels"]),
+                  "manual labels",
+              )
+              c = api("commits/" + head)
+              require(
+                  len(c["parents"]) == 1
+                  and c["parents"][0]["sha"] == base
+                  and c["author"]["id"] == 49699333
+                  and c["commit"]["verification"]["verified"],
+                  "unverified commit",
+              )
+              files = c["files"]
+              require(
+                  len(files) == 1
+                  and files[0]["filename"] == "Cargo.lock"
+                  and files[0]["status"] == "modified",
+                  "non-lockfile edits",
+              )
+
+              def read(name, sha):
+                  obj = api(f"contents/{name}?ref={sha}")
+                  require(
+                      obj["type"] == "file" and obj["encoding"] == "base64", "unsupported content"
+                  )
+                  return base64.b64decode(obj["content"])
+
+              require(
+                  hashlib.sha256(read(run["path"], base)).hexdigest() == ci_digest,
+                  "CI definition changed",
+              )
+              validate_lock(read("Cargo.lock", base).decode(), read("Cargo.lock", head).decode())
+              checks = api(f"commits/{head}/check-runs?per_page=100")
+              rows = checks["check_runs"]
+              require(
+                  len(rows) == checks["total_count"]
+                  and all(x["conclusion"] == "success" for x in rows)
+                  and any(
+                      x["app"]["slug"] == "github-actions"
+                      and x["name"] == "check"
+                      and x["check_suite"]["id"] == run["check_suite_id"]
+                      for x in rows
+                  ),
+                  "missing or failed checks",
+              )
+              status = api(f"commits/{head}/status")
+              require(
+                  not status["total_count"] or status["state"] == "success", "external checks"
+              )
+              latest = api(path)
+              require(
+                  latest["mergeable_state"] == "clean"
+                  and latest["head"]["sha"] == head
+                  and latest["base"]["sha"] == base
+                  and latest["state"] == "open"
+                  and not latest["draft"]
+                  and latest["updated_at"] == pr["updated_at"]
+                  and api("git/ref/heads/" + branch)["object"]["sha"] == base,
+                  "changed or blocked PR",
+              )
+              return path + "/merge", {"sha": head, "merge_method": "squash"}
+
+
+          def main():
+              env = os.environ
+              repo = env["EXPECTED_REPOSITORY"]
+              require(env["GITHUB_REPOSITORY"] == repo, "repository mismatch")
+
+              def api(path, data=None):
+                  request = urllib.request.Request(
+                      "https://api.github.com/repos/" + repo + "/" + path,
+                      headers={
+                          "Authorization": "Bearer " + env["GH_TOKEN"],
+                          "Accept": "application/vnd.github+json",
+                          "Content-Type": "application/json",
+                      },
+                      method="GET" if data is None else "PUT",
+                      data=None if data is None else json.dumps(data).encode(),
+                  )
+                  with urllib.request.urlopen(request, timeout=15) as response:
+                      return json.load(response)
+
+              try:
+                  target, body = gate(
+                      json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text()),
+                      api,
+                      repo,
+                      env["EXPECTED_BRANCH"],
+                      env["CI_DIGEST"],
+                  )
+              except SystemExit as skip:
+                  print(skip)
+                  return
+              if not api(target, body).get("merged"):
+                  raise RuntimeError("GitHub declined the pinned merge")
+              print("Merged tested utility crate patches")
+
+
+          if __name__ == "__main__":
+              main()
+          PY
