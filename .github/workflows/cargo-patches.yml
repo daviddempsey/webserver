@@ -26,7 +26,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EXPECTED_REPOSITORY: daviddempsey/webserver
           EXPECTED_BRANCH: develop
-          CI_DIGEST: '488aaf2451fc19359eed9688fbd87da2823b0435b116d09f1ed151ac66822908'
+          CI_DIGEST: 'a1d7dac607788ba6028782a352357ae86ebc1b76a1d6205d48f17fcf60178d5f'
         shell: bash
         run: |
           python3 -I - <<'PY'
